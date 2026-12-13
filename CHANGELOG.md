@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Bug fixes
+
+- `ReceiveFrame` raises `InvalidCommand` for the command byte `0xff` instead of accepting the internal sentinel
+  `Command._NONE`. A stray start token followed by `0xff` in a stream no longer starts a bogus frame that swallows the
+  following valid frames.
+
 ## Release 0.0.6 - 2026-04-27
 
 ### Features

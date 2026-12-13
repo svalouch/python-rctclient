@@ -4,6 +4,7 @@ Tests the ReceiveFrame class.
 '''
 
 import pytest
+from rctclient.exceptions import InvalidCommand
 from rctclient.frame import ReceiveFrame
 from rctclient.types import Command
 
@@ -71,3 +72,17 @@ class TestReceiveFrame:
         assert frame.address == 0, 'Standard frames have no address'
         assert frame.data == bytearray.fromhex('505320362e30204241334c000000000000000000000000000000000000000000000000'
                                                '0000000000000000000000000000000000000000000000000000000000')
+
+    @pytest.mark.parametrize('command', [0x04, 0x07, 0x3c, 0xff])
+    def test_invalid_command(self, command: int) -> None:
+        '''
+        Tests that reserved, unsupported and invalid command bytes raise InvalidCommand right after the command byte.
+        0xff is the internal ``Command._NONE`` sentinel and must not be accepted either: otherwise a stray start token
+        followed by 0xff starts a bogus frame that swallows the following, valid frames.
+        '''
+        data = bytearray.fromhex(f'002b{command:02x}0400000000c2b6')
+        frame = ReceiveFrame()
+        with pytest.raises(InvalidCommand) as exc_info:
+            frame.consume(data)
+        assert exc_info.value.command == command
+        assert exc_info.value.consumed_bytes == 3, 'Consumed the preamble, the start token and the command byte'
