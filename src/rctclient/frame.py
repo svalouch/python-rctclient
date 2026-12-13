@@ -426,6 +426,10 @@ class ReceiveFrame:
                 except ValueError as exc:
                     raise InvalidCommand(str(exc), cmd, i) from exc
 
+                if self._command == Command._NONE:  # pylint: disable=protected-access
+                    # internal sentinel of this class, not a command of the protocol
+                    raise InvalidCommand(f'{cmd} is not a valid Command', cmd, i)
+
                 if self._command == Command.EXTENSION:
                     raise InvalidCommand('EXTENSION is not supported', cmd, i)
 
