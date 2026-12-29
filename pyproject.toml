@@ -39,6 +39,7 @@ rctclient = "rctclient.cli:cli"
 
 [dependency-groups]
 dev = [
+    "click",
     "mypy>=1.17.1",
     "ruff>=0.12.10",
 ]

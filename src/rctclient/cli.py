@@ -14,6 +14,7 @@ import socket
 import sys
 from datetime import UTC, datetime
 from typing import List, Optional
+from weakref import WeakKeyDictionary
 
 try:
     import click
@@ -69,17 +70,79 @@ else:
     autocomp_registry = {'autocompletion': autocomplete_registry_name}
 
 
-def receive_frame(sock: socket.socket, timeout: int = 2) -> ReceiveFrame:
+# Keep unread bytes per socket so a frame split across recv() calls is not lost.
+_RECEIVE_BUFFERS: WeakKeyDictionary[socket.socket, bytearray] = WeakKeyDictionary()
+
+
+def receive_frame(sock: socket.socket, timeout: int = 2, target_id: Optional[int] = None) -> ReceiveFrame:
     '''
     Receives a frame from a socket.
 
+    When target_id is provided, unrelated frames are ignored and the last valid
+    response for that ID in the data already received is returned. Incomplete
+    trailing data is retained for the next call.
+
     :param sock: The socket to receive from.
     :param timeout: Receive timeout in seconds.
+    :param target_id: Optional object ID to wait for.
     :returns: The received frame.
     :raises TimeoutError: If the timeout expired.
     '''
-    frame = ReceiveFrame()
+    receive_buffer = _RECEIVE_BUFFERS.setdefault(sock, bytearray())
+    last_matching_frame: Optional[ReceiveFrame] = None
+
     while True:
+        # Process every complete frame currently buffered before reading again.
+        while receive_buffer:
+            # Bytes before a start token are ignored by ReceiveFrame. Drop them
+            # here so an incomplete frame does not cause the buffer to grow.
+            start = receive_buffer.find(b'+')
+            if start < 0:
+                receive_buffer.clear()
+                break
+            if start:
+                del receive_buffer[:start]
+
+            frame = ReceiveFrame()
+            try:
+                consumed = frame.consume(receive_buffer)
+            except FrameCRCMismatch as exc:
+                if target_id is None:
+                    receive_buffer.clear()
+                    raise
+                consumed = exc.consumed_bytes
+                if consumed <= 0:
+                    raise
+                log.debug('Skipping frame with invalid CRC (%d bytes)', consumed)
+                del receive_buffer[:consumed]
+                continue
+            except (InvalidCommand, FrameLengthExceeded):
+                # The parser cannot establish a safe frame boundary. Do not
+                # let malformed trailing data replace an already valid reply.
+                receive_buffer.clear()
+                if last_matching_frame is not None:
+                    return last_matching_frame
+                raise
+
+            log.debug('Frame consumed %d bytes', consumed)
+            if not frame.complete():
+                # Keep the entire partial frame; it will be parsed again after
+                # the next recv() appends more bytes.
+                break
+
+            del receive_buffer[:consumed]
+            if target_id is None:
+                if receive_buffer:
+                    log.warning('Frame complete, but buffer still contains %d bytes', len(receive_buffer))
+                    log.debug('Leftover bytes: %s', receive_buffer.hex())
+                receive_buffer.clear()
+                return frame
+            if frame.id == target_id:
+                last_matching_frame = frame
+
+        if target_id is not None and last_matching_frame is not None:
+            return last_matching_frame
+
         try:
             ready_read, _, _ = select.select([sock], [], [], timeout)
         except select.error as exc:
@@ -90,13 +153,7 @@ def receive_frame(sock: socket.socket, timeout: int = 2) -> ReceiveFrame:
             buf = sock.recv(1024)
             if len(buf) > 0:
                 log.debug('Received %d bytes: %s', len(buf), buf.hex())
-                i = frame.consume(buf)
-                log.debug('Frame consumed %d bytes', i)
-                if frame.complete():
-                    if len(buf) > i:
-                        log.warning('Frame complete, but buffer still contains %d bytes', len(buf) - i)
-                        log.debug('Leftover bytes: %s', buf[i:].hex())
-                    return frame
+                receive_buffer.extend(buf)
     raise TimeoutError
 
 
@@ -227,7 +284,7 @@ def read_value(ctx, port: int, host: str, id: Optional[str], name: Optional[str]
     else:
         sock.send(make_frame(command=Command.READ, id=oinfo.object_id))
     try:
-        rframe = receive_frame(sock)
+        rframe = receive_frame(sock, target_id=oinfo.object_id)
     except FrameCRCMismatch as exc:
         log.error('Received frame CRC mismatch: received 0x%X but calculated 0x%X',
                   exc.received_crc, exc.calculated_crc)
