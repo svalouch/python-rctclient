@@ -1,3 +1,4 @@
+click
 flake8
 mypy
 pytest
